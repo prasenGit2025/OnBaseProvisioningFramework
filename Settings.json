@@ -2,7 +2,7 @@
   "machineName": "RDV-011256.hylandqa.net",
   "deploymentMode": "Remote",
   "configurationName": "UnityInstall",
-  "remoteUsername": "ONBASE\\prroy",
+  "remoteUsername": "ONBASE\\bnawande",
   "remoting": {
     "bootstrapViaDcom": true,
     "allowedRemoteAddresses": [
@@ -29,6 +29,7 @@
     "onBaseConfigurationExtraMsiArgs": "ALLUSERS=1",
     "onBaseConfigurationTimeoutMinutes": 15,
     "onBaseStudioMsiRelativePath": "Install\\x64\\OnBase Studio\\Hyland OnBase Studio x64.msi",
+    "onBaseStudioVersion": "",
     "onBaseStudioExtraMsiArgs": "ALLUSERS=1",
     "onBaseStudioTimeoutMinutes": 15,
 
@@ -99,8 +100,9 @@
     "vcRedistDownloadUrl": "https://aka.ms/vs/17/release/vc_redist.x64.exe",
     "vcRedistMinimumVersion": "14.44.0",
     "sqlEncrypt": true,
-  "sqlTrustServerCertificate": false,
-  "healthTimeoutSeconds": 120,
-  "healthPollSeconds": 10
+  "sqlTrustServerCertificate": true,
+  "enableWindowsFeatures": true,
+  "healthTimeoutSeconds": 600,
+  "healthPollSeconds": 15
   }
 }

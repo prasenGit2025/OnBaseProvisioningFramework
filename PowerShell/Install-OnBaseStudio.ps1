@@ -213,6 +213,24 @@ $installScript = {
 
         return $null
     }
+        # Machine-wide registrations matching the staged MSI's ProductCode or exact ProductName.
+        function Get-InstalledStudio {
+        param([string]$ProductName,[string]$ProductCode)
+        $keys=@(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        )
+        @(Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue | Where-Object {
+        $name=[string](Get-ObjectProperty $_ 'DisplayName')
+        $_.PSChildName -ieq $ProductCode -or $name -ieq $ProductName
+        } | ForEach-Object {
+        [pscustomobject]@{
+        ProductCode = [string]$_.PSChildName
+        DisplayName = [string](Get-ObjectProperty $_ 'DisplayName')
+        DisplayVersion = [string](Get-ObjectProperty $_ 'DisplayVersion')
+        }
+        })
+        }
 
     function Release-ComObject {
         param($Object)
@@ -801,6 +819,46 @@ $installScript = {
             "$($report.ProductName) $($report.ProductVersion) " +
             "[$($report.Architecture)]"
         )
+                # --------------------------------------------------------------------
+
+        # 4b. Skip if this exact package is already installed.
+
+        # --------------------------------------------------------------------
+
+        $report.Stage = 'DetectingExisting'
+
+        $installed = @(Get-InstalledStudio -ProductName $package.ProductName -ProductCode $report.ProductCode)
+        
+        if (-not $uninstallExisting -and $installed.Count -gt 0) {
+
+        $exact = @($installed | Where-Object {
+
+        $_.ProductCode -ieq $report.ProductCode -and
+
+        $_.DisplayVersion -eq $report.ProductVersion
+
+        })
+        
+        if ($exact.Count -gt 0) {
+
+        Write-Host "[$env:COMPUTERNAME] [SKIP] $($report.ProductName) $($report.ProductVersion) already installed ($($report.ProductCode))."
+
+        $report.Stage = 'AlreadyInstalled'
+
+        $report.ExitCode = 0
+
+        $report.Message = 'Studio already installed at the configured version; installation skipped.'
+
+        return $report
+
+        }
+        
+        $found = ($installed | ForEach-Object { "$($_.DisplayName) $($_.DisplayVersion) $($_.ProductCode)" }) -join '; '
+
+        throw "A different Studio installation exists: $found. No install was started. Review it, or rerun with -UninstallExisting to replace it."
+
+        }
+        
 
         if (Test-Path -LiteralPath $busyKey) {
             throw (

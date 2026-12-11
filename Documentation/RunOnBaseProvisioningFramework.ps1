@@ -732,10 +732,10 @@ $LASTEXITCODE
 
 ==========My Latest Command
 
-Set-Location 'C:\Users\PRROY\source\OnBaseProvisioningFramework'
+Set-Location 'C:\Migration\OnBaseProvisioningFramework'
 
 $cred = Get-Credential `
-    -UserName 'ONBASE\prroy' `
+    -UserName 'ONBASE\bnawande'
     -Message 'Remote provisioning credentials: EXISTING Windows password'
 
 $hsi = Get-Credential `
@@ -751,18 +751,17 @@ $launchParams = @{
     SaCredential                         = $sa
 
     # Reuse the working endpoint without registration or WinRM restart.
-    BootstrapUnityInstall                = $true
+    BootstrapUnityInstall                = $false
 
     # Overrides the earlier settings value Stop with a supported parent value.
     OnSqlVersionMismatch                 = 'Fail'
 
-    'SkipInstall-SqlServer'               = $false
-    'SkipCreate-Odbc'                     = $true
+    'SkipInstall-SqlServer'               = $true
     'SkipInitializeOnBaseDatabase'        = $true
     'SkipInstall-HylandIdSAndApi'          = $true
     'SkipInstall-OnBaseApplicationServer' = $true
     'SkipInstall-UnityClient'             = $true
-    'SkipInstall-OnBaseConfiguration'      = $true
+    'SkipInstall-OnBaseConfiguration'      = $false
     'SkipInstall-OnBaseStudio'             = $true
     'SkipVerify-Installation'             = $true
 }

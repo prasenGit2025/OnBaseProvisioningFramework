@@ -30,8 +30,14 @@
  Both are Boolean settings. Establish SQL/server HTTPS trust before deployment.
  No certificate-validation bypass is used for downloads or service probes.
 
- Integrated read-only IIS/.NET 4.8/WCF preflight; Windows features are NOT
- installed automatically. Protected IIS/Web.config/ACL backups precede servicing.
+ IIS/WCF prerequisites: missing required Windows features are enabled
+ automatically (appServer.enableWindowsFeatures, default true; set false for
+ the previous detect-only behaviour). Server uses Install-WindowsFeature
+ (Web-*/NET-WCF-*), Windows 10/11 uses Enable-WindowsOptionalFeature -All
+ (IIS-*/WCF-*). A required reboot checkpoints FeaturePendingReboot and returns
+ 3010 before any VC++/uninstall/MSI work; resume rechecks features, then
+ continues normally. Assert-Prerequisites still verifies the final state.
+  Protected IIS/Web.config/ACL backups precede servicing.
  Target-side exclusive locking prevents overlapping executions. Staged media is
  SHA256 checked. Backups and operation-specific logs are retained after success.
  App pool gets RX at the code root, Modify only in writable directories.
@@ -118,11 +124,14 @@ $installScript={
     $vcBefore=$null; $vcAfter=$null; $prereqCode=$null; $prereqLog=$null; $msiExit=$null
     $probeUrl=''; $probeStatus='Not run'
     $logFile=Join-Path 'C:\Temp' ('AppServerInstall_{0}.log' -f $operation)
+        # Single source of truth for required Windows features (used by enable + verify).
+    $requiredServerFeatures=@('Web-Server','Web-Asp-Net45','Web-Net-Ext45','Web-ISAPI-Ext','Web-ISAPI-Filter','Web-Scripting-Tools','NET-WCF-HTTP-Activation45')
+    $requiredClientFeatures=@('IIS-WebServerRole','IIS-ASPNET45','IIS-NetFxExtensibility45','IIS-ISAPIExtensions','IIS-ISAPIFilter','IIS-ManagementScriptingTools','WCF-HTTP-Activation45')
 
     function New-StageResult {
         param([string]$Stage,[int]$Code,[string]$Message)
-        $canResume=($ownsState -and $null -ne $state -and $state.Phase -in @(
-            'PrerequisitePendingReboot','UninstallPendingReboot','MsiPendingReboot'))
+            $canResume=($ownsState -and $null -ne $state -and $state.Phase -in @(
+            'FeaturePendingReboot','PrerequisitePendingReboot','UninstallPendingReboot','MsiPendingReboot'))
         [pscustomobject]@{
             Computer=$env:COMPUTERNAME;Stage=$Stage;ExitCode=$Code;MsiExitCode=$msiExit
             RebootRequired=($Code -eq 3010);ResumeSupported=$true
@@ -336,9 +345,25 @@ $installScript={
         if($found.Count -eq 1){return [string]$found[0].Groups['value'].Value}
         return $null
     }
+    # Loads Microsoft.Web.Administration explicitly. Importing WebAdministration does not
+    # guarantee it is loaded (seen on Windows 11). Tries the GAC first, then the IIS directory.
+    function Initialize-IisManagementAssembly {
+        $typeName='Microsoft.Web.Administration.ServerManager'
+        if($typeName -as [type]){return}
+        try{
+            Add-Type -AssemblyName 'Microsoft.Web.Administration, Version=7.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35' -ErrorAction Stop
+        }catch{}
+        if($typeName -as [type]){return}
+        $dll=Join-Path $env:SystemRoot 'System32\inetsrv\Microsoft.Web.Administration.dll'
+        if(Test-Path -LiteralPath $dll -PathType Leaf){Add-Type -Path $dll -ErrorAction Stop}
+        if(-not ($typeName -as [type])){
+            throw "Microsoft.Web.Administration is not available on $env:COMPUTERNAME (GAC or $dll). Check that the IIS management features are enabled."
+        }
+    }
     function Assert-Prerequisites {
         Import-Module WebAdministration -ErrorAction Stop
         $null=Get-Command Backup-WebConfiguration -ErrorAction Stop
+         Initialize-IisManagementAssembly
         foreach($serviceName in @('WAS','W3SVC')){
             $service=Get-Service -Name $serviceName -ErrorAction Stop
             if($service.Status -ne 'Running'){throw "Required service $serviceName is not running. Prepare IIS first."}
@@ -347,25 +372,95 @@ $installScript={
         if([int]$release.Release -lt 528040){throw '.NET Framework 4.8 or later is required by this preflight.'}
         $missing=[Collections.Generic.List[string]]::new()
         if(Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue){
-            foreach($feature in @('Web-Server','Web-Asp-Net45','Web-Net-Ext45','Web-ISAPI-Ext','Web-ISAPI-Filter','Web-Scripting-Tools','NET-WCF-HTTP-Activation45')){
+            foreach($feature in $requiredServerFeatures){
                 $item=Get-WindowsFeature -Name $feature -ErrorAction Stop
                 if(-not $item -or -not $item.Installed){[void]$missing.Add($feature)}
             }
         }elseif(Get-Command Get-WindowsOptionalFeature -ErrorAction SilentlyContinue){
-            foreach($feature in @('IIS-WebServerRole','IIS-ASPNET45','IIS-NetFxExtensibility45','IIS-ISAPIExtensions','IIS-ISAPIFilter','IIS-ManagementScriptingTools','WCF-HTTP-Activation45')){
+            foreach($feature in $requiredClientFeatures){
                 $item=Get-WindowsOptionalFeature -Online -FeatureName $feature -ErrorAction Stop
                 if([string]$item.State -ne 'Enabled'){[void]$missing.Add($feature)}
             }
         }else{throw 'Required IIS/WCF feature state cannot be verified through this endpoint. Prepare/validate prerequisites using an approved management route.'}
         if($missing.Count){throw "Required features not enabled: $($missing -join ', '). Prepare them and handle any reboot before this operation."}
     }
+
+        <#
+     Install-RequiredWindowsFeatures
+     - Enables only the required IIS/WCF features that are missing; already-enabled
+       features are skipped (no change, no restart).
+     - Windows Server + ServerManager -> Install-WindowsFeature (dependencies included).
+       Windows 10/11 (or no ServerManager) -> Enable-WindowsOptionalFeature -All -NoRestart
+       (-All adds parents such as WCF-Services45 and WAS-*).
+     - Stops if a required feature does not exist on this OS edition.
+     - Never restarts Windows. Returns $true when a reboot is needed (including features
+       already in EnablePending); the caller checkpoints FeaturePendingReboot and returns 3010.
+     - Starts WAS/W3SVC when no reboot is needed, so Assert-Prerequisites can pass.
+     - appServer.enableWindowsFeatures=false -> does nothing (detect-only as before).
+    #>
+    function Install-RequiredWindowsFeatures {
+        if(-not [bool]$Options.EnableWindowsFeatures){return $false}
+        $os=Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        Import-Module ServerManager -ErrorAction SilentlyContinue
+        $useServer=($os.ProductType -ne 1) -and [bool](Get-Command Install-WindowsFeature -ErrorAction SilentlyContinue)
+        $reboot=$false
+        if($useServer){
+            $items=@(Get-WindowsFeature -Name $requiredServerFeatures -ErrorAction Stop)
+            $known=@($items|ForEach-Object {$_.Name})
+            $unknown=@($requiredServerFeatures|Where-Object {$_ -notin $known})
+            if($unknown.Count){throw "Required features not available on '$($os.Caption)': $($unknown -join ', ')"}
+            $missing=@($items|Where-Object {-not $_.Installed}|ForEach-Object {$_.Name})
+            if(-not $missing.Count){Write-Host "[$env:COMPUTERNAME] [SKIP] Required IIS/WCF features already installed." -ForegroundColor Green;return $false}
+            Write-Host "[$env:COMPUTERNAME] Windows Server - installing missing features: $($missing -join ', ')" -ForegroundColor Yellow
+            Set-Phase 'FeatureInProgress'
+            $r=Install-WindowsFeature -Name $missing -IncludeManagementTools -ErrorAction Stop
+            if(-not $r.Success){throw "Install-WindowsFeature failed for: $($missing -join ', ')"}
+            $reboot=([string]$r.RestartNeeded -eq 'Yes')
+        }else{
+            $states=@{}
+            foreach($name in $requiredClientFeatures){
+                $item=Get-WindowsOptionalFeature -Online -FeatureName $name -ErrorAction SilentlyContinue
+                if(-not $item){throw "Required feature $name not available on '$($os.Caption)'."}
+                $states[$name]=[string]$item.State
+            }
+            $missing=@($requiredClientFeatures|Where-Object {$states[$_] -notin @('Enabled','EnablePending')})
+            $pending=@($requiredClientFeatures|Where-Object {$states[$_] -eq 'EnablePending'})
+            if(-not $missing.Count -and -not $pending.Count){Write-Host "[$env:COMPUTERNAME] [SKIP] Required IIS/WCF features already enabled." -ForegroundColor Green;return $false}
+            if($missing.Count){
+                Write-Host "[$env:COMPUTERNAME] Client OS - enabling missing features: $($missing -join ', ')" -ForegroundColor Yellow
+                Set-Phase 'FeatureInProgress'
+                $r=Enable-WindowsOptionalFeature -Online -All -NoRestart -FeatureName $missing -ErrorAction Stop
+                $reboot=[bool]$r.RestartNeeded
+                foreach($name in $requiredClientFeatures){
+                    $now=[string](Get-WindowsOptionalFeature -Online -FeatureName $name -ErrorAction Stop).State
+                    if($now -notin @('Enabled','EnablePending')){throw "Feature $name not enabled after Enable-WindowsOptionalFeature (state $now)."}
+                    if($now -eq 'EnablePending'){$reboot=$true}
+                }
+            }else{$reboot=$true}
+        }
+        if(-not $reboot){
+            foreach($svc in @('WAS','W3SVC')){
+                if(Get-Service -Name $svc -ErrorAction SilentlyContinue){
+                    Set-Service -Name $svc -StartupType Automatic -ErrorAction Stop
+                    Start-Service -Name $svc -ErrorAction Stop
+                }
+            }
+            Write-Host "[$env:COMPUTERNAME] Required IIS/WCF features enabled; no reboot needed." -ForegroundColor Green
+        }
+        return $reboot
+    }
+
     function New-SqlConnectionString {
         param([string]$Password)
         $builder=[Data.SqlClient.SqlConnectionStringBuilder]::new()
-        $builder.DataSource=[string]$Options.SqlInstance;$builder.InitialCatalog=[string]$Options.DatabaseName
-        $builder.IntegratedSecurity=$false;$builder.UserID=$DatabaseCredential.UserName;$builder.Password=$Password
-        $builder.Encrypt=[bool]$Options.SqlEncrypt;$builder.TrustServerCertificate=[bool]$Options.SqlTrustServerCertificate
-        $builder.ConnectTimeout=15
+        $builder['Data Source']=[string]$Options.SqlInstance
+        $builder['Initial Catalog']=[string]$Options.DatabaseName
+        $builder['Integrated Security']=$false
+        $builder['User ID']=$DatabaseCredential.UserName
+        $builder['Password']=$Password
+        $builder['Encrypt']=[bool]$Options.SqlEncrypt
+        $builder['TrustServerCertificate']=[bool]$Options.SqlTrustServerCertificate
+        $builder['Connect Timeout']=15
         return $builder.ConnectionString
     }
     function Test-DatabaseCredential {
@@ -460,9 +555,22 @@ $installScript={
                 throw 'External/protected appSettings requires a separately reviewed IdS update; no Web.config changes saved.'
             }
             $idsKeys=@($appSettings.SelectNodes("add[@key='IdentityServerAddress' or @key='Hyland.IdentityService.Url']"))
-            foreach($key in $idsKeys){$key.SetAttribute('value',"<redacted URL>")}
+            foreach($key in $idsKeys){$key.SetAttribute('value',('{0}://{1}/{2}' -f 'https',$fqdn,$Options.IdpApp))}
             if(-not $idsKeys.Count){Write-Warning 'No supported IdS app-setting key exists; no unverified key was added.'}
+            #---------------------
+            $dmsKey=$appSettings.SelectSingleNode("add[@key='dmsdatasource']")
+            if($dmsKey){$dmsKey.SetAttribute('value',[string]$Options.DsnName)}
+            else{Write-Warning 'No dmsdatasource key exists; no unverified key was added.'}
+            #---------------------
         }else{Write-Warning 'No appSettings section exists; no unverified IdS settings were added.'}
+
+        #---------------
+        $identityNode=$configuration.SelectSingleNode('system.web/identity')
+        if($identityNode){
+            [void]$identityNode.ParentNode.RemoveChild($identityNode)
+            Write-Warning "[$env:COMPUTERNAME] Removed system.web/identity (registry ASPNET_SETREG impersonation); the App Server runs as the pool identity."
+        }
+        #----------------
         # Secure an empty same-directory temporary file before writing secrets.
         $temporary=Join-Path $physicalPath ('.onbase-'+[guid]::NewGuid().ToString('N')+'.config')
         try{
@@ -471,7 +579,8 @@ $installScript={
             $check=Read-ConfigurationXml -Path $temporary
             if(-not $check.SelectSingleNode('/configuration/connectionStrings')){throw 'Edited XML validation failed.'}
             $check=$null
-            [IO.File]::Replace($temporary,$path,$null,$false)
+            # PowerShell turns $null into "" for .NET string parameters; [NullString]::Value passes a real null (no backup file).
+            [IO.File]::Replace($temporary,$path,[NullString]::Value,$false)
         }finally{
             $document=$null
             if(Test-Path -LiteralPath $temporary){Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue}
@@ -527,7 +636,7 @@ $installScript={
                 try{
                     $remaining=[Math]::Max(1,[int][Math]::Ceiling($Seconds-$watch.Elapsed.TotalSeconds))
                     $request=[Net.HttpWebRequest]::Create($Url);$request.AllowAutoRedirect=$false
-                    $request.Timeout=[Math]::Min(10000,$remaining*1000);$request.ReadWriteTimeout=$request.Timeout
+                    $request.Timeout=[Math]::Min(90000,$remaining*1000);$request.ReadWriteTimeout=$request.Timeout
                     $response=$request.GetResponse();$code=[int]$response.StatusCode
                     if($code -ge 200 -and $code -le 299){return "$code OK"}
                     $last="HTTP $code (redirect is not service success)"
@@ -572,7 +681,7 @@ $installScript={
             if($state.Schema -ne 2){throw 'Checkpoint schema differs. Preserve it and use the original matching revision; no automatic migration/replay.'}
             if($state.OperationId -ne $operation -or $state.Computer -ine $env:COMPUTERNAME){throw 'Checkpoint operation/machine mismatch.'}
             if($state.InputFingerprint -ne $fingerprint){throw 'Installer inputs changed since checkpoint; resume refused.'}
-            if($state.Phase -notin @('PrerequisitePendingReboot','UninstallPendingReboot','MsiPendingReboot')){throw "Checkpoint '$($state.Phase)' is not a reboot continuation."}
+                        if($state.Phase -notin @('FeaturePendingReboot','PrerequisitePendingReboot','UninstallPendingReboot','MsiPendingReboot')){throw "Checkpoint '$($state.Phase)' is not a reboot continuation."}
             if([string]$state.BootTicks -eq (Get-BootTicks)){throw 'No changed boot time; resume refused.'}
             $ownsState=$true
             Protect-Directory -Path $stateDirectory
@@ -616,7 +725,19 @@ $installScript={
             $system=Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
             if($system.PartOfDomain){$fqdn="$($system.DNSHostName).$($system.Domain)"}
         }
+
+        # Enable missing IIS/WCF features first; checkpoint + 3010 if Windows needs a reboot.
+        # Runs before VC++, uninstall and MSI, so nothing else has been changed yet.
+        if(-not $configureOnly){
+            $featureReboot=[bool](Install-RequiredWindowsFeatures|Select-Object -Last 1)
+            if($featureReboot){
+                $state.BootTicks=Get-BootTicks;Set-Phase 'FeaturePendingReboot'
+                return New-StageResult 'FeatureRebootRequired' 3010 'Required Windows features enabled; reboot required. Resume rechecks features, then continues with VC++/MSI. No Application Server uninstall/MSI has run.'
+            }
+            if($state.Phase -in @('FeatureInProgress','FeaturePendingReboot')){Set-Phase 'Preparing'}
+        }
         Assert-Prerequisites
+
         $sites=@(Get-Website -ErrorAction Stop|Where-Object {$_.Name -ieq $siteName})
         if($sites.Count -ne 1){throw "Expected exactly one website named '$siteName'."}
         if([string]$sites[0].State -ne 'Started'){throw "Website '$siteName' is not Started."}
@@ -630,7 +751,14 @@ $installScript={
         $manager=[Microsoft.Web.Administration.ServerManager]::new()
         try{
             $pool=$manager.ApplicationPools[$appPoolName]
-            if($pool -and [int]$pool.ProcessModel.IdentityType -ne 4){throw 'Existing pool has a custom identity; explicit identity/ACL review required. It will not be overwritten.'}
+            # Record once per operation, before any MSI: -1 = pool absent, otherwise the IdentityType value.
+            if(-not $state.PSObject.Properties['PoolIdentityBeforeMsi']){
+                $before=if($pool){[int]$pool.ProcessModel.IdentityType}else{-1}
+                $state|Add-Member -NotePropertyName PoolIdentityBeforeMsi -NotePropertyValue $before;Save-State
+            }
+            # The MSI "owns" a non-4 identity only if the pool was absent or ApplicationPoolIdentity before it ran.
+            $msiOwnsIdentity=([int]$state.PoolIdentityBeforeMsi -in @(-1,4))
+            if($pool -and [int]$pool.ProcessModel.IdentityType -ne 4 -and -not $msiOwnsIdentity){throw 'Existing pool has a custom identity; explicit identity/ACL review required. It will not be overwritten.'}
             foreach($site in $manager.Sites){foreach($application in $site.Applications){
                 if($application.ApplicationPoolName -ieq $appPoolName -and -not ($site.Name -ieq $siteName -and $application.Path -eq $appPath)){
                     throw "Pool '$appPoolName' is shared with another application; explicit review required."
@@ -675,7 +803,7 @@ $installScript={
         $minimum=[version]$Options.VcMinimumVersion
         $vcBefore=Get-VcX64RuntimeVersion;$vcAfter=$vcBefore
         if($vcBefore -and $vcBefore -ge $minimum){Write-Host "[$env:COMPUTERNAME] VC++ x64 $vcBefore meets $minimum; skipped." -ForegroundColor Green}
-        elseif($isResume){throw 'VC++ minimum absent after reboot; no repeated prerequisite installation.'}
+        elseif($isResume -and $phase -ne 'FeaturePendingReboot'){throw 'VC++ minimum absent after reboot; no repeated prerequisite installation.'}
         else{
             Set-Phase 'PrerequisitePreparing'
             $stageDirectory=Join-Path $stateDirectory 'VcPrerequisite';Protect-Directory -Path $stageDirectory
@@ -777,7 +905,15 @@ $installScript={
         $manager=[Microsoft.Web.Administration.ServerManager]::new()
         try{
             $pool=$manager.ApplicationPools[$appPoolName]
-            if([int]$pool.ProcessModel.IdentityType -ne 4){throw 'Pool identity is not ApplicationPoolIdentity; explicit review required.'}
+            $identity=[int]$pool.ProcessModel.IdentityType
+            if($identity -ne 4){
+                $before=if($state.PSObject.Properties['PoolIdentityBeforeMsi']){[int]$state.PoolIdentityBeforeMsi}else{$null}
+                # 0=LocalSystem, 1=LocalService, 2=NetworkService. 3=SpecificUser is never changed automatically.
+                if($before -in @(-1,4) -and $identity -in @(0,1,2)){
+                    Write-Warning "[$env:COMPUTERNAME] Pool '$appPoolName' identity set to $($pool.ProcessModel.IdentityType) by the MSI; switching to ApplicationPoolIdentity."
+                    $pool.ProcessModel.IdentityType=[Microsoft.Web.Administration.ProcessModelIdentityType]::ApplicationPoolIdentity
+                }else{throw 'Pool identity is not ApplicationPoolIdentity; explicit review required.'}
+            }
             foreach($site in $manager.Sites){foreach($application in $site.Applications){
                 if($application.ApplicationPoolName -ieq $appPoolName -and -not ($site.Name -ieq $siteName -and $application.Path -eq $appPath)){throw 'App pool became shared; refusing reconciliation.'}
             }}
@@ -796,10 +932,52 @@ $installScript={
         }finally{$manager.Dispose()}
         Update-ApplicationConfiguration
         Grant-ApplicationPermissions
+
+        # Record worker processes that exist before the restart, so we can wait for them to exit.
+        $oldWorkers = @(
+            Get-CimInstance Win32_Process -Filter "Name='w3wp.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match ('-ap "{0}"' -f [regex]::Escape($appPoolName)) } |
+            ForEach-Object ProcessId
+        )
+
         if([string](Get-WebAppPoolState -Name $appPoolName).Value -eq 'Started'){Restart-WebAppPool -Name $appPoolName -ErrorAction Stop}
         else{Start-WebAppPool -Name $appPoolName -ErrorAction Stop}
         Set-Phase 'HealthCheckInProgress'
-        $probeUrl="<redacted URL>"
+
+            # Wait for the recycle to finish, then warm up the app. 503 = still starting; anything else = stop waiting.
+            $warmUrl    = 'https://{0}/{1}/Service.asmx' -f $fqdn, $appName
+            $warmWatch  = [Diagnostics.Stopwatch]::StartNew()
+            $warmStatus = 'not tried'
+            while ($warmWatch.Elapsed.TotalSeconds -lt 600) {
+                $alive = @($oldWorkers | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+                $poolState = [string](Get-WebAppPoolState -Name $appPoolName).Value
+
+                if ($poolState -eq 'Stopped') { $warmStatus = 'pool stopped (possible rapid-fail)'; break }
+
+                if ($alive.Count -eq 0 -and $poolState -eq 'Started') {
+                    try {
+                        $warm = Invoke-WebRequest -Uri $warmUrl -UseBasicParsing -TimeoutSec 240 -ErrorAction Stop
+                        $warmStatus = "HTTP $($warm.StatusCode)"
+                        break
+                    }
+                    catch {
+                        $warmCode = $null
+                        if ($_.Exception.Response) { $warmCode = [int]$_.Exception.Response.StatusCode }
+                        $warmStatus = if ($warmCode) { "HTTP $warmCode" } else { $_.Exception.Message }
+                        $timedOut = ($_.Exception -is [Net.WebException]) -and ($_.Exception.Status -eq [Net.WebExceptionStatus]::Timeout)
+                        if ($warmCode -ne 503 -and -not $timedOut) { break } # real fault or TLS error: let the existing probe report it
+                    }
+                }
+                else {
+                    $warmStatus = "pool=$poolState; old workers still running=$($alive.Count)"
+                }
+
+                Write-Host "[$env:COMPUTERNAME] Waiting for '$appPoolName' ($([int]$warmWatch.Elapsed.TotalSeconds)s): $warmStatus"
+                Start-Sleep -Seconds 15
+            }
+            Write-Host "[$env:COMPUTERNAME] Warm-up finished after $([int]$warmWatch.Elapsed.TotalSeconds)s: $warmStatus"
+
+        $probeUrl=('{0}://{1}/{2}/Service.asmx' -f 'https',$fqdn,$appName)
         $probeStatus=Invoke-HealthProbe -Url $probeUrl -Seconds $Options.HealthTimeoutSeconds -Interval $Options.HealthPollSeconds
         if($probeStatus -notmatch '^2\d\d OK$'){
             Set-Phase 'HealthCheckFailed'
@@ -823,7 +1001,8 @@ $installScript={
                 elseif($priorPhase -in @('UninstallInProgress','UninstallFailed')){$state.Phase='UninstallFailed'}
                 elseif($priorPhase -in @('PrerequisiteInProgress','PrerequisiteFailed')){$state.Phase='PrerequisiteFailed'}
                 elseif($priorPhase -eq 'MsiInProgress'){$state.Phase='OutcomeUnknown'}
-                elseif($priorPhase -notin @('PrerequisitePendingReboot','UninstallPendingReboot','MsiPendingReboot','MsiFailed','Completed','OutcomeUnknown')){$state.Phase='PreparationFailed'}
+                elseif($priorPhase -eq 'FeatureInProgress'){$state.Phase='PrerequisiteFailed'}
+                elseif($priorPhase -notin @('FeaturePendingReboot','PrerequisitePendingReboot','UninstallPendingReboot','MsiPendingReboot','MsiFailed','Completed','OutcomeUnknown')){$state.Phase='PreparationFailed'}
                 Save-State
             }catch{Write-Warning 'Failure-state update failed. Preserve operation directory and inspect it before retry.'}
         }
@@ -874,6 +1053,7 @@ try{
     $physicalPath=[string](Get-ConfigProperty $settings @('appServer','physicalPath') '')
     $sqlEncrypt=Convert-SettingBoolean (Get-ConfigProperty $settings @('appServer','sqlEncrypt') $true) 'appServer.sqlEncrypt'
     $sqlTrust=Convert-SettingBoolean (Get-ConfigProperty $settings @('appServer','sqlTrustServerCertificate') $false) 'appServer.sqlTrustServerCertificate'
+    $enableFeatures=Convert-SettingBoolean (Get-ConfigProperty $settings @('appServer','enableWindowsFeatures') $true) 'appServer.enableWindowsFeatures'
     $vcSource=[string](Get-ConfigProperty $settings @('appServer','vcRedistPath') '')
     $vcUrl=[string](Get-ConfigProperty $settings @('appServer','vcRedistDownloadUrl') '')
     $HealthTimeoutSeconds=[int](Resolve-SettingInput 'HealthTimeoutSeconds' @('appServer','healthTimeoutSeconds') 120)
@@ -903,7 +1083,7 @@ try{
         AppName=$appName;AppPoolName=$poolName;SiteName=$siteName;PhysicalPath=$physicalPath
         ConnectionStringEntryName=$ConnectionStringEntryName
         VcSource=$vcSource;VcDownloadUrl=$vcUrl;VcMinimumVersion=$minimumVersion.ToString()
-        SqlEncrypt=$sqlEncrypt;SqlTrustServerCertificate=$sqlTrust
+        SqlEncrypt=$sqlEncrypt;SqlTrustServerCertificate=$sqlTrust;EnableWindowsFeatures=$enableFeatures
         HealthTimeoutSeconds=$HealthTimeoutSeconds;HealthPollSeconds=$HealthPollSeconds
     }
     $transport=[pscustomobject][ordered]@{
@@ -919,6 +1099,7 @@ try{
     Write-Host "Operation : $OperationId | Resume: $([bool]$ResumeAfterReboot)"
     Write-Host "VC++ x64 minimum : $minimumVersion (Settings.json)"
     Write-Host "SQL Encrypt : $sqlEncrypt | TrustServerCertificate: $sqlTrust"
+    Write-Host "Enable Windows features : $enableFeatures (appServer.enableWindowsFeatures)"
     Write-Host 'Credentials: PSCredential; no JSON/embedded password fallback'
     Write-Warning 'Selected IIS application, connection entry and ACLs will be reconciled. Protected backups are retained. Use an approved maintenance window.'
     $scriptArgs=@($transport,$HsiCredential,$ShareCredential)
